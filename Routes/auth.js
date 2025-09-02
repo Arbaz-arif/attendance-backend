@@ -5,24 +5,7 @@ const User = require("../Models/User");
 
 const router = express.Router();
 
-router.post("/register", async (req, res) => {
-  try {
-    const { name, email, password, role } = req.body;
-    
-    const existingUser = await User.findOne({ email });
-    if (existingUser) {
-      return res.status(400).json({ message: "User already exists" });
-    }
 
-    const hashedPassword = await bcrypt.hash(password, 10);
-    const newUser = new User({ name, email, password: hashedPassword, role });
-    await newUser.save();
-
-    res.json({ message: "User registered successfully" });
-  } catch (err) {
-    res.status(500).json({ message: "Server error" });
-  }
-});
 
 router.post("/login", async (req, res) => {
   try {
@@ -34,7 +17,12 @@ router.post("/login", async (req, res) => {
     }
 
     const token = jwt.sign(
-      { id: user._id, role: user.role },
+      { 
+        id: user._id, 
+        role: user.role,
+        name: user.name,
+        email: user.email
+      },
       process.env.JWT_SECRET || "your-secret-key",
       { expiresIn: "1d" }
     );

@@ -13,8 +13,10 @@ const AttendanceSchema = new mongoose.Schema({
   isLate: { type: Boolean, default: false },
   lateMinutes: { type: Number, default: 0 }, // Minutes late
   notes: { type: String, default: "" }, // User notes
-  editedAt: { type: Date, default: Date.now },
-  editedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User", default: null },
+  createdBy: { type: String, default: "admin" }, // Who created the record
+  createdAt: { type: Date, default: Date.now() }, // When record was created
+  editedAt: { type: Date, default: null }, // When record was last edited
+  editedBy: { type: String, default: null }, // Who last edited the record
   originalStatus: { type: String, default: null }, // Track original status for audit
 }, {
   timestamps: true

@@ -21,6 +21,31 @@ const userSchema = new mongoose.Schema({
     type: String,
     default: "user",
     enum: ["user", "admin"]
+  },
+  department: {
+    type: String,
+    trim: true
+  },
+  position: {
+    type: String,
+    trim: true
+  },
+  phone: {
+    type: String,
+    trim: true
+  },
+  address: {
+    type: String,
+    trim: true
+  },
+  blocked: {
+    type: Boolean,
+    default: false
+  },
+  hourlyRate: {
+    type: Number,
+    default: 0,
+    min: 0
   }
 }, {
   timestamps: true // Automatically adds createdAt & updatedAt

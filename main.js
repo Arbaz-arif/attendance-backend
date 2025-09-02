@@ -7,6 +7,7 @@ const Product = require('./Models/product.model');
 const User = require('./Models/User.js');
 
 const productRoute = require('./Routes/product-route.js');
+const { verifyAdmin, verifyToken } = require('./middleware/auth.js');
 
 //dbConnect();
 
@@ -18,8 +19,10 @@ app.use(cors());
 // Routes
 app.use("/api/products", productRoute);
 app.use("/api/auth", require("./Routes/auth.js"));
-app.use("/api/attendance", require("./Routes/attendace.js"));
-app.use("/api/admin", require("./Routes/admin"));
+app.use("/api/attendance", verifyToken, require("./Routes/attendance.js"));
+app.use("/api/admin", verifyAdmin, require("./Routes/admin"));
+app.use("/api/holidays", require("./Routes/holidays.js"));
+app.use("/api/sessions", verifyToken, require("./Routes/sessions.js"));
 
 app.listen(5000, () => {
     console.log('server is running');
