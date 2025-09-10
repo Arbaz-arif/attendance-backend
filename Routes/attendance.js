@@ -3,6 +3,8 @@ const Attendance = require("../Models/Attendance");
 const Leave = require("../Models/Leave");
 const router = express.Router();
 const User = require("../Models/User");
+const { startSession, stopSession, getActiveSession } = require("../Controller/sessionController");
+const mongoose = require("mongoose");
 
 // Mark attendance with time tracking (admin route)
 router.post("/", async (req, res) => {
@@ -67,8 +69,6 @@ router.post("/", async (req, res) => {
     });
     
     await attendance.save();
-
-    console.log(`Attendance marked: User ${userId} - ${status} on ${date}${isLate ? ` (${lateMinutes} minutes late)` : ''}`);
 
     res.status(201).json({ 
       message: "Attendance marked successfully",
@@ -163,8 +163,6 @@ router.post("/mark", async (req, res) => {
     
     await attendance.save();
 
-    console.log(`User marked attendance: ${status} on ${date}${isLate ? ` (${lateMinutes} minutes late)` : ''}`);
-
     res.status(201).json({ 
       message: "Attendance marked successfully",
       attendance: {
@@ -220,8 +218,6 @@ router.get("/all", async (req, res) => {
     
     const totalRecords = await Attendance.countDocuments(query);
     
-    console.log(`Admin fetched ${attendanceRecords.length} attendance records`);
-    
     res.json({
       records: attendanceRecords,
       pagination: {
@@ -268,6 +264,11 @@ router.get("/stats", async (req, res) => {
     
     if (!userId) {
       return res.status(401).json({ message: "User not authenticated" });
+    }
+
+    // Validate ObjectId format
+    if (!mongoose.Types.ObjectId.isValid(userId)) {
+      return res.status(400).json({ message: "Invalid user ID format" });
     }
     
     const attendanceRecords = await Attendance.find({ userId });
@@ -363,8 +364,6 @@ router.put("/:id", async (req, res) => {
       { new: true, runValidators: true }
     );
 
-    console.log(`Attendance updated: Record ${id} by user ${userId}`);
-
     res.json({ 
       message: "Attendance updated successfully",
       attendance: updatedAttendance
@@ -378,6 +377,26 @@ router.put("/:id", async (req, res) => {
   }
 });
 
+// Get user's own leave applications (moved before /:userId route)
+router.get("/leave", async (req, res) => {
+  try {
+    const userId = req.user?.id; // From auth middleware
+    
+    if (!userId) {
+      return res.status(401).json({ message: "User not authenticated" });
+    }
+    
+    const leaves = await Leave.find({ userId }).sort({ createdAt: -1 });
+    res.json(leaves);
+  } catch (error) {
+    console.error("Error fetching user leaves:", error);
+    res.status(500).json({ 
+      message: "Failed to fetch leave applications",
+      error: error.message 
+    });
+  }
+});
+
 // Get user attendance records
 router.get("/:userId", async (req, res) => {
   try {
@@ -385,6 +404,11 @@ router.get("/:userId", async (req, res) => {
     
     if (!userId) {
       return res.status(400).json({ message: "User ID is required" });
+    }
+
+    // Validate ObjectId format
+    if (!mongoose.Types.ObjectId.isValid(userId)) {
+      return res.status(400).json({ message: "Invalid user ID format" });
     }
 
     const attendance = await Attendance.find({ userId }).sort({ date: -1 });
@@ -404,6 +428,11 @@ router.get("/summary/:userId", async (req, res) => {
   const { year, month } = req.query;
 
   try {
+    // Validate ObjectId format
+    if (!mongoose.Types.ObjectId.isValid(userId)) {
+      return res.status(400).json({ message: "Invalid user ID format" });
+    }
+
     if (!year || !month) {
       return res.status(400).json({ message: "Year and Month are required" });
     }
@@ -418,14 +447,10 @@ router.get("/summary/:userId", async (req, res) => {
       .slice(0, 10);
     const endDate = new Date(`${year}-${month}-31`).toISOString().slice(0, 10);
 
-    console.log(`Fetching attendance summary for user ${userId} from ${startDate} to ${endDate}`);
-
     const attendanceRecords = await Attendance.find({
       userId,
       date: { $gte: startDate, $lte: endDate },
     });
-
-    console.log(`Found ${attendanceRecords.length} attendance records`);
 
     const presentDays = attendanceRecords.filter(
       (record) => record.status === "present"
@@ -465,8 +490,6 @@ router.get("/summary/:userId", async (req, res) => {
         : 0
     };
 
-    console.log(`Attendance summary for ${user.name}:`, summary);
-
     res.json(summary);
   } catch (err) {
     console.error("Server Error:", err);
@@ -496,14 +519,10 @@ router.get("/details/:userId", async (req, res) => {
     const startDate = `${yearInt}-${String(monthInt).padStart(2, "0")}-01`;
     const endDate = `${yearInt}-${String(monthInt + 1).padStart(2, "0")}-01`;
 
-    console.log(`Querying MongoDB from: ${startDate} to ${endDate}`);
-
     const records = await Attendance.find({
       userId,
       date: { $gte: startDate, $lt: endDate },
     }).sort({ date: 1 });
-
-    console.log(`Fetched ${records.length} attendance records`);
 
     res.json(records);
   } catch (error) {
@@ -529,8 +548,6 @@ router.delete("/:id", async (req, res) => {
     }
 
     await Attendance.findByIdAndDelete(id);
-    console.log(`Attendance deleted: Record ${id} by user ${userId}`);
-
     res.json({ message: "Attendance record deleted successfully" });
   } catch (error) {
     console.error("Error deleting attendance:", error);
@@ -620,8 +637,6 @@ router.post("/leave", async (req, res) => {
     
     await leave.save();
 
-    console.log(`User ${userId} applied for ${leaveType} leave from ${startDate} to ${endDate}`);
-
     res.status(201).json({ 
       message: "Leave application submitted successfully",
       leave: {
@@ -643,25 +658,6 @@ router.post("/leave", async (req, res) => {
   }
 });
 
-// Get user's own leave applications
-router.get("/leave", async (req, res) => {
-  try {
-    const userId = req.user?.id; // From auth middleware
-    
-    if (!userId) {
-      return res.status(401).json({ message: "User not authenticated" });
-    }
-    
-    const leaves = await Leave.find({ userId }).sort({ createdAt: -1 });
-    res.json(leaves);
-  } catch (error) {
-    console.error("Error fetching user leaves:", error);
-    res.status(500).json({ 
-      message: "Failed to fetch leave applications",
-      error: error.message 
-    });
-  }
-});
 
 // Cancel leave application (user route)
 router.delete("/leave/:id", async (req, res) => {
@@ -688,8 +684,6 @@ router.delete("/leave/:id", async (req, res) => {
     
     await Leave.findByIdAndDelete(id);
     
-    console.log(`User ${userId} cancelled leave application ${id}`);
-    
     res.json({ message: "Leave application cancelled successfully" });
   } catch (error) {
     console.error("Error cancelling leave application:", error);
@@ -697,6 +691,55 @@ router.delete("/leave/:id", async (req, res) => {
       message: "Failed to cancel leave application",
       error: error.message 
     });
+  }
+});
+
+// ==================== SESSION MANAGEMENT ROUTES ====================
+// Start session (check-in) for current user
+router.post("/session/start", async (req, res) => {
+  try {
+    const userId = req.user?.id;
+    if (!userId) {
+      return res.status(401).json({ message: "User not authenticated" });
+    }
+    
+    req.body.userId = userId;
+    await startSession(req, res);
+  } catch (error) {
+    console.error("Error in user session start:", error);
+    res.status(500).json({ message: "Failed to start session", error: error.message });
+  }
+});
+
+// Stop session (check-out) for current user
+router.post("/session/stop", async (req, res) => {
+  try {
+    const userId = req.user?.id;
+    if (!userId) {
+      return res.status(401).json({ message: "User not authenticated" });
+    }
+    
+    req.body.userId = userId;
+    await stopSession(req, res);
+  } catch (error) {
+    console.error("Error in user session stop:", error);
+    res.status(500).json({ message: "Failed to stop session", error: error.message });
+  }
+});
+
+// Get active session for current user
+router.get("/session/active", async (req, res) => {
+  try {
+    const userId = req.user?.id;
+    if (!userId) {
+      return res.status(401).json({ message: "User not authenticated" });
+    }
+    
+    req.params.userId = userId;
+    await getActiveSession(req, res);
+  } catch (error) {
+    console.error("Error in user active session:", error);
+    res.status(500).json({ message: "Failed to get active session", error: error.message });
   }
 });
 

@@ -4,18 +4,11 @@ const User = require("../Models/User");
 const Leave = require("../Models/Leave");
 const Holiday = require("../Models/Holiday");
 const ActiveSession = require("../Models/ActiveSession");
+const { exportUsers, exportAttendance, exportSalary, getExportOptions } = require("../Controller/exportController");
+const { startSession, stopSession, getActiveSession, getAllActiveSessions, forceStopSession } = require("../Controller/sessionController");
+const { verifyUserOrAdmin } = require("../middleware/auth");
 const router = express.Router();
 
-// Middleware to check if user is admin (you can add this later)
-// const requireAdmin = (req, res, next) => {
-//   if (req.user && req.user.role === 'admin') {
-//     next();
-//   } else {
-//     res.status(403).json({ message: "Admin access required" });
-//   }
-// };
-
-// Get all users with their profiles
 router.get("/users", async (req, res) => {
   try {
     const { page = 1, limit = 100, search, role, department } = req.query;
@@ -51,8 +44,6 @@ router.get("/users", async (req, res) => {
     
     const totalUsers = await User.countDocuments(query);
     
-    console.log(`Admin fetched ${users.length} users (page ${page})`);
-    
     // Return just the users array for frontend compatibility
     res.json(users);
   } catch (error) {
@@ -64,7 +55,7 @@ router.get("/users", async (req, res) => {
 // Create new user (admin only)
 router.post("/users", async (req, res) => {
   try {
-    const { name, email, password, role = 'user', department, position, phone, address } = req.body;
+    const { name, email, password, role = 'user', department, position, phone, address, hourlyRate = 0 } = req.body;
     
     // Validate required fields
     if (!name || !email || !password) {
@@ -97,10 +88,31 @@ router.post("/users", async (req, res) => {
       department: department ? department.trim() : '',
       position: position ? position.trim() : '',
       phone: phone ? phone.trim() : '',
-      address: address ? address.trim() : ''
+      address: address ? address.trim() : '',
+      hourlyRate: parseFloat(hourlyRate) || 0
     });
     
     await newUser.save();
+    
+    // Log the user creation
+    try {
+      await AuditLog.create({
+        action: 'user_created',
+        adminId: req.user._id,
+        targetUserId: newUser._id,
+        changes: {
+          name: newUser.name,
+          email: newUser.email,
+          role: newUser.role,
+          department: newUser.department,
+          position: newUser.position
+        },
+        ipAddress: req.ip || req.connection.remoteAddress,
+        userAgent: req.get('User-Agent')
+      });
+    } catch (auditError) {
+      console.error('Error creating audit log:', auditError);
+    }
     
     // Remove password from response
     const userResponse = newUser.toObject();
@@ -146,14 +158,31 @@ router.get("/users/:id", async (req, res) => {
   }
 });
 
-// Update user profile
-router.put("/users/:id", async (req, res) => {
+// Update user profile (allows users to update their own profile or admins to update any profile)
+router.put("/users/:id", verifyUserOrAdmin, async (req, res) => {
   try {
     const { id } = req.params;
     const { name, email, role, department, position, phone, address, blocked, hourlyRate } = req.body;
     
     if (!id || id === 'undefined') {
       return res.status(400).json({ message: "Valid user ID is required" });
+    }
+    
+    // Get the current user from the token (you'll need to implement this middleware)
+    const currentUser = req.user; // Assuming you have auth middleware that sets req.user
+    
+    // Check if user exists
+    const userToUpdate = await User.findById(id);
+    if (!userToUpdate) {
+      return res.status(404).json({ message: "User not found" });
+    }
+    
+    // Check if current user is admin or updating their own profile
+    const isAdmin = currentUser && currentUser.role === 'admin';
+    const isOwnProfile = currentUser && currentUser.id === id;
+    
+    if (!isAdmin && !isOwnProfile) {
+      return res.status(403).json({ message: "Access denied. You can only update your own profile." });
     }
     
     // Validate required fields
@@ -167,7 +196,7 @@ router.put("/users/:id", async (req, res) => {
       return res.status(400).json({ message: "Invalid email format" });
     }
     
-    // Validate role
+    // Validate role (only admins can change roles)
     if (role && !['user', 'admin'].includes(role)) {
       return res.status(400).json({ message: "Invalid role. Must be 'user' or 'admin'" });
     }
@@ -178,17 +207,22 @@ router.put("/users/:id", async (req, res) => {
       return res.status(400).json({ message: "Email already exists for another user" });
     }
     
+    // Build update data based on user permissions
     const updateData = {
       name: name.trim(),
       email: email.trim().toLowerCase(),
-      role: role || 'user',
       department: department ? department.trim() : '',
       position: position ? position.trim() : '',
       phone: phone ? phone.trim() : '',
-      address: address ? address.trim() : '',
-      blocked: blocked !== undefined ? blocked : false,
-      hourlyRate: hourlyRate !== undefined ? parseFloat(hourlyRate) : 0
+      address: address ? address.trim() : ''
     };
+    
+    // Only admins can update role, blocked status, and hourly rate
+    if (isAdmin) {
+      updateData.role = role || userToUpdate.role;
+      updateData.blocked = blocked !== undefined ? blocked : userToUpdate.blocked;
+      updateData.hourlyRate = hourlyRate !== undefined ? parseFloat(hourlyRate) : userToUpdate.hourlyRate;
+    }
     
     const updatedUser = await User.findByIdAndUpdate(
       id, 
@@ -198,6 +232,32 @@ router.put("/users/:id", async (req, res) => {
     
     if (!updatedUser) {
       return res.status(404).json({ message: "User not found" });
+    }
+
+    // Log the user update
+    try {
+      const changes = {};
+      Object.keys(updateData).forEach(key => {
+        if (userToUpdate[key] !== updatedUser[key]) {
+          changes[key] = {
+            from: userToUpdate[key],
+            to: updatedUser[key]
+          };
+        }
+      });
+
+      if (Object.keys(changes).length > 0) {
+        await AuditLog.create({
+          action: 'user_updated',
+          adminId: req.user._id,
+          targetUserId: id,
+          changes: changes,
+          ipAddress: req.ip || req.connection.remoteAddress,
+          userAgent: req.get('User-Agent')
+        });
+      }
+    } catch (auditError) {
+      console.error('Error creating audit log:', auditError);
     }
     
     console.log(`Admin updated user: ${updatedUser.name} (${id})`);
@@ -344,6 +404,49 @@ router.get("/attendance", async (req, res) => {
     console.error("Error fetching attendance records:", error);
     res.status(500).json({ 
       message: "Failed to fetch attendance records",
+      error: error.message 
+    });
+  }
+});
+
+// Get all attendance records for export (admin only)
+router.get("/attendance/all", async (req, res) => {
+  try {
+    const { status, startDate, endDate, userId } = req.query;
+    
+    let query = {};
+    
+    // Filter by status if provided
+    if (status && status !== 'all') {
+      query.status = status.toLowerCase();
+    }
+    
+    // Filter by date range if provided
+    if (startDate && endDate) {
+      query.date = { $gte: startDate, $lte: endDate };
+    } else if (startDate) {
+      query.date = { $gte: startDate };
+    } else if (endDate) {
+      query.date = { $lte: endDate };
+    }
+    
+    // Filter by user if provided
+    if (userId) {
+      query.userId = userId;
+    }
+    
+    const attendanceRecords = await Attendance.find(query)
+      .populate('userId', 'name email role department position')
+      .sort({ date: -1, createdAt: -1 });
+    
+    console.log(`Admin exported ${attendanceRecords.length} attendance records`);
+    
+    // Return just the records array for export
+    res.json(attendanceRecords);
+  } catch (error) {
+    console.error("Error fetching all attendance records for export:", error);
+    res.status(500).json({ 
+      message: "Failed to fetch attendance records for export",
       error: error.message 
     });
   }
@@ -1275,7 +1378,7 @@ function getThanksgiving(year) {
   return thanksgiving.toISOString().split('T')[0];
 }
 
-// Calculate salary for a user based on hours worked
+// Calculate salary for a user based on automatic calculations
 router.get("/users/:id/salary", async (req, res) => {
   try {
     const { id } = req.params;
@@ -1305,60 +1408,47 @@ router.get("/users/:id/salary", async (req, res) => {
       dateFilter.date = { $lte: endDate };
     }
     
-    // Get attendance records for the user
+    // Get attendance records for the user with automatic calculations
     const attendanceRecords = await Attendance.find({
       userId: id,
       ...dateFilter,
       status: { $in: ['present', 'late'] } // Only count present and late as working days
     }).sort({ date: 1 });
     
-    // Calculate total hours worked
+    // Sum up the automatically calculated values
     let totalHours = 0;
+    let totalSalary = 0;
     let totalDays = 0;
     const dailyHours = [];
     
     for (const record of attendanceRecords) {
-      if (record.checkInTime && record.checkOutTime) {
-        const checkIn = new Date(`${record.date}T${record.checkInTime}`);
-        const checkOut = new Date(`${record.date}T${record.checkOutTime}`);
-        
-        // Calculate hours worked for the day
-        const hoursWorked = (checkOut - checkIn) / (1000 * 60 * 60); // Convert to hours
-        
-        if (hoursWorked > 0) {
-          totalHours += hoursWorked;
-          totalDays++;
-          dailyHours.push({
-            date: record.date,
-            checkIn: record.checkInTime,
-            checkOut: record.checkOutTime,
-            hoursWorked: Math.round(hoursWorked * 100) / 100, // Round to 2 decimal places
-            status: record.status
-          });
-        }
-      } else {
-        // If no check-in/check-out times, assume 8 hours (standard work day)
-        totalHours += 8;
+      const hoursWorked = record.totalHours || 0;
+      const dailySalary = record.dailySalary || 0;
+      
+      if (hoursWorked > 0) {
+        totalHours += hoursWorked;
+        totalSalary += dailySalary;
         totalDays++;
+        
         dailyHours.push({
           date: record.date,
           checkIn: record.checkInTime || 'Not recorded',
           checkOut: record.checkOutTime || 'Not recorded',
-          hoursWorked: 8,
+          hoursWorked: Math.round(hoursWorked * 100) / 100,
+          hourlyRate: record.hourlyRate || user.hourlyRate,
+          dailySalary: Math.round(dailySalary * 100) / 100,
           status: record.status
         });
       }
     }
-    
-    // Calculate salary
-    const totalSalary = totalHours * user.hourlyRate;
     
     res.json({
       user: {
         id: user._id,
         name: user.name,
         email: user.email,
-        hourlyRate: user.hourlyRate
+        hourlyRate: user.hourlyRate,
+        department: user.department || 'N/A'
       },
       period: {
         startDate: startDate || 'All time',
@@ -1368,7 +1458,8 @@ router.get("/users/:id/salary", async (req, res) => {
         totalDays: totalDays,
         totalHours: Math.round(totalHours * 100) / 100,
         hourlyRate: user.hourlyRate,
-        totalSalary: Math.round(totalSalary * 100) / 100
+        totalSalary: Math.round(totalSalary * 100) / 100,
+        averageHoursPerDay: totalDays > 0 ? Math.round((totalHours / totalDays) * 100) / 100 : 0
       },
       dailyHours: dailyHours
     });
@@ -1378,7 +1469,7 @@ router.get("/users/:id/salary", async (req, res) => {
   }
 });
 
-// Get salary summary for all users
+// Get salary summary for all users (using automatic calculations)
 router.get("/salary-summary", async (req, res) => {
   try {
     const { startDate, endDate } = req.query;
@@ -1397,48 +1488,41 @@ router.get("/salary-summary", async (req, res) => {
     const users = await User.find({ 
       role: 'user', 
       hourlyRate: { $gt: 0 } 
-    }).select('name email hourlyRate');
+    }).select('name email hourlyRate department');
     
     const salarySummary = [];
     
     for (const user of users) {
-      // Get attendance records for the user
+      // Get attendance records for the user with automatic salary calculations
       const attendanceRecords = await Attendance.find({
         userId: user._id,
         ...dateFilter,
         status: { $in: ['present', 'late'] }
       });
       
-      // Calculate total hours
+      // Sum up the automatically calculated values
       let totalHours = 0;
+      let totalSalary = 0;
       let totalDays = 0;
       
       for (const record of attendanceRecords) {
-        if (record.checkInTime && record.checkOutTime) {
-          const checkIn = new Date(`${record.date}T${record.checkInTime}`);
-          const checkOut = new Date(`${record.date}T${record.checkOutTime}`);
-          const hoursWorked = (checkOut - checkIn) / (1000 * 60 * 60);
-          
-          if (hoursWorked > 0) {
-            totalHours += hoursWorked;
-            totalDays++;
-          }
-        } else {
-          totalHours += 8; // Standard 8-hour day
+        totalHours += record.totalHours || 0;
+        totalSalary += record.dailySalary || 0;
+        if (record.totalHours > 0) {
           totalDays++;
         }
       }
-      
-      const totalSalary = totalHours * user.hourlyRate;
       
       salarySummary.push({
         userId: user._id,
         name: user.name,
         email: user.email,
+        department: user.department || 'N/A',
         hourlyRate: user.hourlyRate,
         totalDays: totalDays,
         totalHours: Math.round(totalHours * 100) / 100,
-        totalSalary: Math.round(totalSalary * 100) / 100
+        totalSalary: Math.round(totalSalary * 100) / 100,
+        averageHoursPerDay: totalDays > 0 ? Math.round((totalHours / totalDays) * 100) / 100 : 0
       });
     }
     
@@ -1552,15 +1636,21 @@ router.post("/sessions/stop", async (req, res) => {
     
     await activeSession.save();
     
-    // Update attendance record
+    // Update attendance record with new session
     const attendance = await Attendance.findOne({
       userId: userId,
       date: today
     });
     
     if (attendance) {
-      attendance.checkOutTime = checkOutTime.toTimeString().split(' ')[0].substring(0, 5);
-      attendance.totalHours = activeSession.totalHours;
+      // Find the active session and end it
+      const activeSessionIndex = attendance.sessions.findIndex(s => s.isActive);
+      if (activeSessionIndex !== -1) {
+        attendance.sessions[activeSessionIndex].checkOutTime = checkOutTime.toTimeString().split(' ')[0].substring(0, 5);
+        attendance.sessions[activeSessionIndex].isActive = false;
+        attendance.sessions[activeSessionIndex].endedAt = checkOutTime;
+      }
+      
       await attendance.save();
     }
     
@@ -1572,6 +1662,288 @@ router.post("/sessions/stop", async (req, res) => {
   } catch (error) {
     console.error("Error stopping session:", error);
     res.status(500).json({ message: "Failed to stop session", error: error.message });
+  }
+});
+
+// Multiple check-in/check-out functionality
+router.post("/attendance/checkin", async (req, res) => {
+  try {
+    const { userId } = req.body;
+    
+    if (!userId) {
+      return res.status(400).json({ message: "User ID is required" });
+    }
+    
+    const today = new Date().toISOString().split('T')[0];
+    const currentTime = new Date().toTimeString().split(' ')[0].substring(0, 5);
+    
+    // Find or create attendance record for today
+    let attendance = await Attendance.findOne({
+      userId: userId,
+      date: today
+    });
+    
+    if (!attendance) {
+      // Create new attendance record
+      attendance = new Attendance({
+        userId: userId,
+        date: today,
+        status: 'present',
+        sessions: []
+      });
+    }
+    
+    // Check if user is already checked in
+    const activeSession = attendance.sessions.find(s => s.isActive);
+    if (activeSession) {
+      return res.status(400).json({ message: "User is already checked in. Please check out first." });
+    }
+    
+    // Add new check-in session
+    attendance.sessions.push({
+      checkInTime: currentTime,
+      isActive: true,
+      createdAt: new Date()
+    });
+    
+    attendance.isActive = true;
+    await attendance.save();
+    
+    res.json({
+      message: "Checked in successfully",
+      checkInTime: currentTime,
+      attendance: attendance
+    });
+  } catch (error) {
+    console.error("Error checking in:", error);
+    res.status(500).json({ message: "Failed to check in", error: error.message });
+  }
+});
+
+router.post("/attendance/checkout", async (req, res) => {
+  try {
+    const { userId } = req.body;
+    
+    if (!userId) {
+      return res.status(400).json({ message: "User ID is required" });
+    }
+    
+    const today = new Date().toISOString().split('T')[0];
+    const currentTime = new Date().toTimeString().split(' ')[0].substring(0, 5);
+    
+    // Find attendance record for today
+    const attendance = await Attendance.findOne({
+      userId: userId,
+      date: today
+    });
+    
+    if (!attendance) {
+      return res.status(404).json({ message: "No attendance record found for today" });
+    }
+    
+    // Find active session
+    const activeSessionIndex = attendance.sessions.findIndex(s => s.isActive);
+    if (activeSessionIndex === -1) {
+      return res.status(400).json({ message: "User is not currently checked in" });
+    }
+    
+    // End the active session
+    attendance.sessions[activeSessionIndex].checkOutTime = currentTime;
+    attendance.sessions[activeSessionIndex].isActive = false;
+    attendance.sessions[activeSessionIndex].endedAt = new Date();
+    
+    // Check if there are any other active sessions
+    const hasActiveSessions = attendance.sessions.some(s => s.isActive);
+    attendance.isActive = hasActiveSessions;
+    
+    await attendance.save();
+    
+    res.json({
+      message: "Checked out successfully",
+      checkOutTime: currentTime,
+      attendance: attendance
+    });
+  } catch (error) {
+    console.error("Error checking out:", error);
+    res.status(500).json({ message: "Failed to check out", error: error.message });
+  }
+});
+
+// Admin force stop work session
+router.post("/attendance/force-stop", async (req, res) => {
+  try {
+    const { userId, adminId, date } = req.body;
+    
+    if (!userId) {
+      return res.status(400).json({ message: "User ID is required" });
+    }
+    
+    // Use provided date or default to today
+    const targetDate = date || new Date().toISOString().split('T')[0];
+    const currentTime = new Date().toTimeString().split(' ')[0].substring(0, 5);
+    
+    // Find attendance record for the specified date
+    const attendance = await Attendance.findOne({
+      userId: userId,
+      date: targetDate
+    });
+    
+    if (!attendance) {
+      return res.status(404).json({ message: `No attendance record found for ${targetDate}` });
+    }
+    
+    // Find and force stop all active sessions
+    let forceStoppedSessions = 0;
+    for (let session of attendance.sessions) {
+      if (session.isActive) {
+        session.checkOutTime = currentTime;
+        session.isActive = false;
+        session.endedAt = new Date();
+        session.forceStopped = true;
+        session.forceStoppedBy = adminId || 'admin';
+        session.forceStoppedAt = new Date();
+        forceStoppedSessions++;
+      }
+    }
+    
+    if (forceStoppedSessions === 0) {
+      return res.status(400).json({ message: "No active sessions found to force stop" });
+    }
+    
+    // Mark attendance as force stopped
+    attendance.isActive = false;
+    attendance.forceStopped = true;
+    attendance.forceStoppedBy = adminId || 'admin';
+    attendance.forceStoppedAt = new Date();
+    
+    await attendance.save();
+    
+    // Also stop any active session in ActiveSession model for this date
+    await ActiveSession.updateMany(
+      { userId: userId, date: targetDate, isActive: true },
+      { 
+        isActive: false, 
+        lastUpdated: new Date(),
+        forceStopped: true,
+        forceStoppedBy: adminId || 'admin'
+      }
+    );
+    
+    res.json({
+      message: `Force stopped ${forceStoppedSessions} active session(s) for ${targetDate}`,
+      forceStoppedAt: currentTime,
+      forceStoppedBy: adminId || 'admin',
+      date: targetDate,
+      attendance: attendance
+    });
+  } catch (error) {
+    console.error("Error force stopping session:", error);
+    res.status(500).json({ message: "Failed to force stop session", error: error.message });
+  }
+});
+
+// Force stop attendance record by ID (for any day)
+router.post("/attendance/force-stop-by-id", async (req, res) => {
+  try {
+    const { attendanceId, adminId } = req.body;
+    
+    if (!attendanceId) {
+      return res.status(400).json({ message: "Attendance ID is required" });
+    }
+    
+    const currentTime = new Date().toTimeString().split(' ')[0].substring(0, 5);
+    
+    // Find attendance record by ID
+    const attendance = await Attendance.findById(attendanceId);
+    
+    if (!attendance) {
+      return res.status(404).json({ message: "Attendance record not found" });
+    }
+    
+    // Find and force stop all active sessions
+    let forceStoppedSessions = 0;
+    for (let session of attendance.sessions) {
+      if (session.isActive) {
+        session.checkOutTime = currentTime;
+        session.isActive = false;
+        session.endedAt = new Date();
+        session.forceStopped = true;
+        session.forceStoppedBy = adminId || 'admin';
+        session.forceStoppedAt = new Date();
+        forceStoppedSessions++;
+      }
+    }
+    
+    if (forceStoppedSessions === 0) {
+      return res.status(400).json({ message: "No active sessions found to force stop" });
+    }
+    
+    // Mark attendance as force stopped
+    attendance.isActive = false;
+    attendance.forceStopped = true;
+    attendance.forceStoppedBy = adminId || 'admin';
+    attendance.forceStoppedAt = new Date();
+    
+    await attendance.save();
+    
+    // Also stop any active session in ActiveSession model for this date
+    await ActiveSession.updateMany(
+      { userId: attendance.userId, date: attendance.date, isActive: true },
+      { 
+        isActive: false, 
+        lastUpdated: new Date(),
+        forceStopped: true,
+        forceStoppedBy: adminId || 'admin'
+      }
+    );
+    
+    res.json({
+      message: `Force stopped ${forceStoppedSessions} active session(s) for ${attendance.date}`,
+      forceStoppedAt: currentTime,
+      forceStoppedBy: adminId || 'admin',
+      date: attendance.date,
+      attendance: attendance
+    });
+  } catch (error) {
+    console.error("Error force stopping attendance by ID:", error);
+    res.status(500).json({ message: "Failed to force stop attendance", error: error.message });
+  }
+});
+
+// Get current check-in status for user
+router.get("/attendance/status/:userId", async (req, res) => {
+  try {
+    const { userId } = req.params;
+    const today = new Date().toISOString().split('T')[0];
+    
+    const attendance = await Attendance.findOne({
+      userId: userId,
+      date: today
+    });
+    
+    if (!attendance) {
+      return res.json({
+        isCheckedIn: false,
+        currentSession: null,
+        totalSessions: 0,
+        totalHours: 0
+      });
+    }
+    
+    const activeSession = attendance.sessions.find(s => s.isActive);
+    const totalSessions = attendance.sessions.length;
+    
+    res.json({
+      isCheckedIn: !!activeSession,
+      currentSession: activeSession,
+      totalSessions: totalSessions,
+      totalHours: attendance.totalHours || 0,
+      dailySalary: attendance.dailySalary || 0,
+      sessions: attendance.sessions
+    });
+  } catch (error) {
+    console.error("Error getting attendance status:", error);
+    res.status(500).json({ message: "Failed to get attendance status", error: error.message });
   }
 });
 
@@ -1611,22 +1983,37 @@ router.get("/sessions/active/:userId", async (req, res) => {
 // Get all active sessions (admin only)
 router.get("/sessions/active", async (req, res) => {
   try {
+    // First, clean up any dummy sessions
+    await ActiveSession.deleteMany({
+      $or: [
+        { userName: { $regex: /dummy/i } },
+        { userName: { $regex: /test/i } },
+        { userName: { $regex: /unknown/i } },
+        { userName: { $regex: /employee/i } }
+      ]
+    });
+    
     const activeSessions = await ActiveSession.find({ isActive: true })
-      .populate('userId', 'name email hourlyRate')
+      .populate('userId', 'name email department position hourlyRate')
       .sort({ checkInTime: -1 });
     
     // Calculate current hours for each session
     const sessionsWithCurrentHours = activeSessions.map(session => {
       const currentTime = new Date();
       const currentHours = (currentTime - session.checkInTime) / (1000 * 60 * 60);
+      const duration = Math.floor((currentTime - session.checkInTime) / 1000);
       
       return {
         ...session.toObject(),
-        currentHours: Math.round(currentHours * 100) / 100
+        currentHours: Math.round(currentHours * 100) / 100,
+        currentDuration: duration
       };
     });
     
-    res.json(sessionsWithCurrentHours);
+    res.json({
+      sessions: sessionsWithCurrentHours,
+      count: sessionsWithCurrentHours.length
+    });
   } catch (error) {
     console.error("Error getting active sessions:", error);
     res.status(500).json({ message: "Failed to get active sessions", error: error.message });
@@ -1697,6 +2084,793 @@ router.delete("/holidays/:id", async (req, res) => {
   } catch (error) {
     console.error("Error deleting holiday:", error);
     res.status(500).json({ message: "Failed to delete holiday", error: error.message });
+  }
+});
+
+// ==================== EXPORT ROUTES ====================
+
+// Get export options (users, departments, etc.)
+router.get("/export/options", getExportOptions);
+
+// Export users data
+router.get("/export/users", exportUsers);
+
+// Export attendance data
+router.get("/export/attendance", exportAttendance);
+
+// Export salary data
+router.get("/export/salary", exportSalary);
+
+// Export leaves data
+router.get("/export/leaves", async (req, res) => {
+  try {
+    const { 
+      format = 'csv', 
+      startDate, 
+      endDate, 
+      userId, 
+      status,
+      department 
+    } = req.query;
+    
+    // Build query for filtering leaves
+    let query = {};
+    
+    // Date range filter
+    if (startDate && endDate) {
+      query.startDate = { $gte: startDate };
+      query.endDate = { $lte: endDate };
+    } else if (startDate) {
+      query.startDate = { $gte: startDate };
+    } else if (endDate) {
+      query.endDate = { $lte: endDate };
+    }
+    
+    // User filter
+    if (userId && userId !== 'all') {
+      query.userId = userId;
+    }
+    
+    // Status filter
+    if (status && status !== 'all') {
+      query.status = status.toLowerCase();
+    }
+    
+    // Department filter - need to join with User collection
+    let userQuery = {};
+    if (department && department !== 'all') {
+      userQuery.department = department;
+    }
+    
+    // Fetch leave records with user population
+    const leaveRecords = await Leave.find(query)
+      .populate({
+        path: 'userId',
+        select: 'name email role department position',
+        match: userQuery
+      })
+      .sort({ createdAt: -1 });
+    
+    // Filter out records where user doesn't match department filter
+    const filteredRecords = leaveRecords.filter(record => record.userId);
+    
+    if (filteredRecords.length === 0) {
+      return res.status(404).json({ message: 'No leave records found matching the criteria' });
+    }
+    
+    // Prepare data for export
+    const exportData = filteredRecords.map(record => ({
+      'Employee Name': record.userId?.name || 'Unknown',
+      'Email': record.userId?.email || '',
+      'Department': record.userId?.department || '',
+      'Position': record.userId?.position || '',
+      'Leave Type': record.leaveType || '',
+      'Start Date': new Date(record.startDate).toLocaleDateString(),
+      'End Date': new Date(record.endDate).toLocaleDateString(),
+      'Duration (Days)': record.duration || 0,
+      'Reason': record.reason || '',
+      'Status': record.status || '',
+      'Applied Date': new Date(record.createdAt).toLocaleDateString(),
+      'Reviewed By': record.reviewedBy || '',
+      'Reviewed At': record.reviewedAt ? new Date(record.reviewedAt).toLocaleDateString() : '',
+      'Admin Notes': record.adminNotes || ''
+    }));
+    
+    const timestamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    const filename = `leaves_export_${timestamp}`;
+    
+    if (format.toLowerCase() === 'excel' || format.toLowerCase() === 'xlsx') {
+      // Export as Excel
+      const XLSX = require('xlsx');
+      const worksheet = XLSX.utils.json_to_sheet(exportData);
+      const workbook = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(workbook, worksheet, 'Leaves');
+      
+      const excelBuffer = XLSX.write(workbook, { type: 'buffer', bookType: 'xlsx' });
+      
+      res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+      res.setHeader('Content-Disposition', `attachment; filename="${filename}.xlsx"`);
+      res.send(excelBuffer);
+    } else {
+      // Export as CSV
+      const createCsvWriter = require('csv-writer').createObjectCsvWriter;
+      const path = require('path');
+      const fs = require('fs');
+      
+      // Ensure directory exists
+      const ensureDirectoryExists = (filePath) => {
+        const dirname = path.dirname(filePath);
+        if (!fs.existsSync(dirname)) {
+          fs.mkdirSync(dirname, { recursive: true });
+        }
+      };
+      
+      const csvWriter = createCsvWriter({
+        path: path.join(__dirname, `../exports/${filename}.csv`),
+        header: [
+          { id: 'Employee Name', title: 'Employee Name' },
+          { id: 'Email', title: 'Email' },
+          { id: 'Department', title: 'Department' },
+          { id: 'Position', title: 'Position' },
+          { id: 'Leave Type', title: 'Leave Type' },
+          { id: 'Start Date', title: 'Start Date' },
+          { id: 'End Date', title: 'End Date' },
+          { id: 'Duration (Days)', title: 'Duration (Days)' },
+          { id: 'Reason', title: 'Reason' },
+          { id: 'Status', title: 'Status' },
+          { id: 'Applied Date', title: 'Applied Date' },
+          { id: 'Reviewed By', title: 'Reviewed By' },
+          { id: 'Reviewed At', title: 'Reviewed At' },
+          { id: 'Admin Notes', title: 'Admin Notes' }
+        ]
+      });
+      
+      ensureDirectoryExists(path.join(__dirname, '../exports/'));
+      await csvWriter.writeRecords(exportData);
+      
+      res.setHeader('Content-Type', 'text/csv');
+      res.setHeader('Content-Disposition', `attachment; filename="${filename}.csv"`);
+      res.download(path.join(__dirname, `../exports/${filename}.csv`));
+    }
+    
+    console.log(`Exported ${filteredRecords.length} leave records in ${format} format`);
+  } catch (error) {
+    console.error('Error exporting leaves:', error);
+    res.status(500).json({ message: 'Failed to export leaves', error: error.message });
+  }
+});
+
+// Export all data (comprehensive export)
+router.get("/export/all", async (req, res) => {
+  try {
+    const { 
+      format = 'excel', 
+      startDate, 
+      endDate, 
+      userId, 
+      department 
+    } = req.query;
+    
+    // Build date filter
+    let dateFilter = {};
+    if (startDate && endDate) {
+      dateFilter.date = { $gte: startDate, $lte: endDate };
+    } else if (startDate) {
+      dateFilter.date = { $gte: startDate };
+    } else if (endDate) {
+      dateFilter.date = { $lte: endDate };
+    }
+    
+    // Build user query
+    let userQuery = {};
+    if (userId && userId !== 'all') {
+      userQuery._id = userId;
+    }
+    if (department && department !== 'all') {
+      userQuery.department = department;
+    }
+    
+    // Get all data
+    const [users, attendanceRecords, leaveRecords] = await Promise.all([
+      User.find(userQuery).select('-password').sort({ createdAt: -1 }),
+      Attendance.find(dateFilter).populate('userId', 'name email department position').sort({ date: -1 }),
+      Leave.find({
+        ...(startDate && endDate ? {
+          startDate: { $lte: endDate },
+          endDate: { $gte: startDate }
+        } : {}),
+        ...(userId && userId !== 'all' ? { userId } : {}),
+        ...(department && department !== 'all' ? { 'userId': { $in: await User.find({ department }).select('_id') } } : {})
+      }).populate('userId', 'name email department position').sort({ createdAt: -1 })
+    ]);
+    
+    // Filter leave records by department if needed
+    const filteredLeaveRecords = department && department !== 'all' 
+      ? leaveRecords.filter(record => record.userId?.department === department)
+      : leaveRecords;
+    
+    // Get salary data
+    const salaryData = [];
+    const usersWithRates = users.filter(user => user.hourlyRate > 0);
+    
+    for (const user of usersWithRates) {
+      const userAttendanceRecords = attendanceRecords.filter(r => r.userId?._id.toString() === user._id.toString());
+      
+      let totalHours = 0;
+      let totalSalary = 0;
+      let totalDays = 0;
+      
+      for (const record of userAttendanceRecords) {
+        const hoursWorked = record.totalHours || 0;
+        const dailySalary = record.dailySalary || 0;
+        
+        if (hoursWorked > 0) {
+          totalHours += hoursWorked;
+          totalSalary += dailySalary;
+          totalDays++;
+        }
+      }
+      
+      if (totalDays > 0) {
+        salaryData.push({
+          'Employee Name': user.name,
+          'Email': user.email,
+          'Department': user.department || '',
+          'Position': user.position || '',
+          'Total Days': totalDays,
+          'Total Hours': Math.round(totalHours * 100) / 100,
+          'Hourly Rate': user.hourlyRate,
+          'Total Salary': Math.round(totalSalary * 100) / 100
+        });
+      }
+    }
+    
+    // Prepare data for different sheets
+    const usersData = users.map(user => ({
+      'Name': user.name || '',
+      'Email': user.email || '',
+      'Role': user.role || '',
+      'Department': user.department || '',
+      'Position': user.position || '',
+      'Phone': user.phone || '',
+      'Address': user.address || '',
+      'Hourly Rate': user.hourlyRate || 0,
+      'Status': user.blocked ? 'Blocked' : 'Active',
+      'Created At': new Date(user.createdAt).toLocaleDateString()
+    }));
+    
+    const attendanceData = attendanceRecords.map(record => ({
+      'Date': new Date(record.date).toLocaleDateString(),
+      'Employee Name': record.userId?.name || 'Unknown',
+      'Email': record.userId?.email || '',
+      'Department': record.userId?.department || '',
+      'Status': record.status || '',
+      'Check In Time': record.checkInTime || '',
+      'Check Out Time': record.checkOutTime || '',
+      'Total Hours': record.totalHours || 0,
+      'Daily Salary': record.dailySalary || 0,
+      'Is Late': record.isLate ? 'Yes' : 'No',
+      'Late Minutes': record.lateMinutes || 0,
+      'Notes': record.notes || ''
+    }));
+    
+    const leavesData = filteredLeaveRecords.map(record => ({
+      'Employee Name': record.userId?.name || 'Unknown',
+      'Email': record.userId?.email || '',
+      'Department': record.userId?.department || '',
+      'Leave Type': record.leaveType || '',
+      'Start Date': new Date(record.startDate).toLocaleDateString(),
+      'End Date': new Date(record.endDate).toLocaleDateString(),
+      'Duration (Days)': record.duration || 0,
+      'Reason': record.reason || '',
+      'Status': record.status || '',
+      'Applied Date': new Date(record.createdAt).toLocaleDateString(),
+      'Reviewed By': record.reviewedBy || '',
+      'Admin Notes': record.adminNotes || ''
+    }));
+    
+    // Get overview statistics
+    const overviewData = [
+      { 'Metric': 'Total Users', 'Value': users.length, 'Period': 'All Time' },
+      { 'Metric': 'Total Attendance Records', 'Value': attendanceRecords.length, 'Period': 'All Time' },
+      { 'Metric': 'Total Leave Applications', 'Value': filteredLeaveRecords.length, 'Period': 'All Time' },
+      { 'Metric': 'Users with Salary Data', 'Value': salaryData.length, 'Period': 'All Time' },
+      { 'Metric': 'Present Records', 'Value': attendanceRecords.filter(r => r.status === 'present').length, 'Period': 'All Time' },
+      { 'Metric': 'Absent Records', 'Value': attendanceRecords.filter(r => r.status === 'absent').length, 'Period': 'All Time' },
+      { 'Metric': 'Leave Records', 'Value': attendanceRecords.filter(r => r.status === 'leave').length, 'Period': 'All Time' },
+      { 'Metric': 'Late Records', 'Value': attendanceRecords.filter(r => r.status === 'late').length, 'Period': 'All Time' }
+    ];
+    
+    const timestamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    const filename = `complete_data_export_${timestamp}`;
+    
+    if (format.toLowerCase() === 'excel' || format.toLowerCase() === 'xlsx') {
+      // Export as Excel with multiple sheets
+      const XLSX = require('xlsx');
+      const workbook = XLSX.utils.book_new();
+      
+      // Add sheets
+      XLSX.utils.book_append_sheet(workbook, XLSX.utils.json_to_sheet(overviewData), 'Overview');
+      XLSX.utils.book_append_sheet(workbook, XLSX.utils.json_to_sheet(usersData), 'Users');
+      XLSX.utils.book_append_sheet(workbook, XLSX.utils.json_to_sheet(attendanceData), 'Attendance');
+      XLSX.utils.book_append_sheet(workbook, XLSX.utils.json_to_sheet(leavesData), 'Leaves');
+      XLSX.utils.book_append_sheet(workbook, XLSX.utils.json_to_sheet(salaryData), 'Salary');
+      
+      const excelBuffer = XLSX.write(workbook, { type: 'buffer', bookType: 'xlsx' });
+      
+      res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+      res.setHeader('Content-Disposition', `attachment; filename="${filename}.xlsx"`);
+      res.send(excelBuffer);
+    } else {
+      // Export as CSV (combine all data)
+      const createCsvWriter = require('csv-writer').createObjectCsvWriter;
+      const path = require('path');
+      const fs = require('fs');
+      
+      // Ensure directory exists
+      const ensureDirectoryExists = (filePath) => {
+        const dirname = path.dirname(filePath);
+        if (!fs.existsSync(dirname)) {
+          fs.mkdirSync(dirname, { recursive: true });
+        }
+      };
+      
+      // Combine all data into one comprehensive CSV
+      const combinedData = [
+        // Overview section
+        { 'Section': 'OVERVIEW', 'Data Type': 'Total Users', 'Value': users.length, 'Details': 'All Time' },
+        { 'Section': 'OVERVIEW', 'Data Type': 'Total Attendance Records', 'Value': attendanceRecords.length, 'Details': 'All Time' },
+        { 'Section': 'OVERVIEW', 'Data Type': 'Total Leave Applications', 'Value': filteredLeaveRecords.length, 'Details': 'All Time' },
+        { 'Section': 'OVERVIEW', 'Data Type': 'Users with Salary Data', 'Value': salaryData.length, 'Details': 'All Time' },
+        { 'Section': 'OVERVIEW', 'Data Type': 'Present Records', 'Value': attendanceRecords.filter(r => r.status === 'present').length, 'Details': 'All Time' },
+        { 'Section': 'OVERVIEW', 'Data Type': 'Absent Records', 'Value': attendanceRecords.filter(r => r.status === 'absent').length, 'Details': 'All Time' },
+        { 'Section': 'OVERVIEW', 'Data Type': 'Leave Records', 'Value': attendanceRecords.filter(r => r.status === 'leave').length, 'Details': 'All Time' },
+        { 'Section': 'OVERVIEW', 'Data Type': 'Late Records', 'Value': attendanceRecords.filter(r => r.status === 'late').length, 'Details': 'All Time' },
+        
+        // Users section
+        ...usersData.map(user => ({
+          'Section': 'USERS',
+          'Data Type': 'User Record',
+          'Value': user.Name,
+          'Details': `${user.Email} - ${user.Department} - ${user.Role}`
+        })),
+        
+        // Attendance section
+        ...attendanceData.map(att => ({
+          'Section': 'ATTENDANCE',
+          'Data Type': 'Attendance Record',
+          'Value': att.EmployeeName,
+          'Details': `${att.Date} - ${att.Status} - ${att['Check In Time']} to ${att['Check Out Time']}`
+        })),
+        
+        // Leaves section
+        ...leavesData.map(leave => ({
+          'Section': 'LEAVES',
+          'Data Type': 'Leave Application',
+          'Value': leave['Employee Name'],
+          'Details': `${leave['Leave Type']} - ${leave['Start Date']} to ${leave['End Date']} - ${leave.Status}`
+        })),
+        
+        // Salary section
+        ...salaryData.map(salary => ({
+          'Section': 'SALARY',
+          'Data Type': 'Salary Summary',
+          'Value': salary['Employee Name'],
+          'Details': `${salary['Total Hours']} hours - $${salary['Total Salary']}`
+        }))
+      ];
+      
+      const csvWriter = createCsvWriter({
+        path: path.join(__dirname, `../exports/${filename}.csv`),
+        header: [
+          { id: 'Section', title: 'Section' },
+          { id: 'Data Type', title: 'Data Type' },
+          { id: 'Value', title: 'Value' },
+          { id: 'Details', title: 'Details' }
+        ]
+      });
+      
+      ensureDirectoryExists(path.join(__dirname, '../exports/'));
+      await csvWriter.writeRecords(combinedData);
+      
+      res.setHeader('Content-Type', 'text/csv');
+      res.setHeader('Content-Disposition', `attachment; filename="${filename}.csv"`);
+      res.download(path.join(__dirname, `../exports/${filename}.csv`));
+    }
+    
+    console.log(`Exported complete data: ${users.length} users, ${attendanceRecords.length} attendance records, ${filteredLeaveRecords.length} leave records, ${salaryData.length} salary records in ${format} format`);
+  } catch (error) {
+    console.error('Error exporting all data:', error);
+    res.status(500).json({ message: 'Failed to export all data', error: error.message });
+  }
+});
+
+// Export overview data
+router.get("/export/overview", async (req, res) => {
+  try {
+    const { 
+      format = 'csv', 
+      startDate, 
+      endDate 
+    } = req.query;
+    
+    // Get overview statistics
+    const totalUsers = await User.countDocuments();
+    const totalAttendanceRecords = await Attendance.countDocuments();
+    const totalLeaves = await Leave.countDocuments();
+    
+    // Get current month stats
+    const currentDate = new Date();
+    const currentMonth = currentDate.getMonth() + 1;
+    const currentYear = currentDate.getFullYear();
+    
+    const startDateFilter = startDate || `${currentYear}-${String(currentMonth).padStart(2, '0')}-01`;
+    const endDateFilter = endDate || `${currentYear}-${String(currentMonth).padStart(2, '0')}-31`;
+    
+    // Get attendance records for the period
+    const attendanceRecords = await Attendance.find({
+      date: { $gte: startDateFilter, $lte: endDateFilter }
+    }).populate('userId', 'name email department');
+    
+    // Get leave records for the period
+    const leaveRecords = await Leave.find({
+      startDate: { $lte: endDateFilter },
+      endDate: { $gte: startDateFilter }
+    }).populate('userId', 'name email department');
+    
+    // Calculate statistics
+    const presentCount = attendanceRecords.filter(r => r.status === 'present').length;
+    const absentCount = attendanceRecords.filter(r => r.status === 'absent').length;
+    const leaveCount = attendanceRecords.filter(r => r.status === 'leave').length;
+    const lateCount = attendanceRecords.filter(r => r.status === 'late').length;
+    
+    // Get department stats
+    const departmentStats = await User.aggregate([
+      { $group: { _id: '$department', count: { $sum: 1 } } },
+      { $sort: { count: -1 } }
+    ]);
+    
+    // Get role stats
+    const roleStats = await User.aggregate([
+      { $group: { _id: '$role', count: { $sum: 1 } } },
+      { $sort: { count: -1 } }
+    ]);
+    
+    // Prepare data for export
+    const exportData = [
+      {
+        'Metric': 'Total Users',
+        'Value': totalUsers,
+        'Period': `${startDateFilter} to ${endDateFilter}`
+      },
+      {
+        'Metric': 'Total Attendance Records',
+        'Value': totalAttendanceRecords,
+        'Period': 'All Time'
+      },
+      {
+        'Metric': 'Total Leave Applications',
+        'Value': totalLeaves,
+        'Period': 'All Time'
+      },
+      {
+        'Metric': 'Present Today',
+        'Value': presentCount,
+        'Period': `${startDateFilter} to ${endDateFilter}`
+      },
+      {
+        'Metric': 'Absent Today',
+        'Value': absentCount,
+        'Period': `${startDateFilter} to ${endDateFilter}`
+      },
+      {
+        'Metric': 'On Leave Today',
+        'Value': leaveCount,
+        'Period': `${startDateFilter} to ${endDateFilter}`
+      },
+      {
+        'Metric': 'Late Today',
+        'Value': lateCount,
+        'Period': `${startDateFilter} to ${endDateFilter}`
+      }
+    ];
+    
+    // Add department breakdown
+    departmentStats.forEach(dept => {
+      exportData.push({
+        'Metric': `Department: ${dept._id || 'Not Specified'}`,
+        'Value': dept.count,
+        'Period': 'All Time'
+      });
+    });
+    
+    // Add role breakdown
+    roleStats.forEach(role => {
+      exportData.push({
+        'Metric': `Role: ${role._id}`,
+        'Value': role.count,
+        'Period': 'All Time'
+      });
+    });
+    
+    const timestamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    const filename = `overview_export_${timestamp}`;
+    
+    if (format.toLowerCase() === 'excel' || format.toLowerCase() === 'xlsx') {
+      // Export as Excel
+      const XLSX = require('xlsx');
+      const worksheet = XLSX.utils.json_to_sheet(exportData);
+      const workbook = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(workbook, worksheet, 'Overview');
+      
+      const excelBuffer = XLSX.write(workbook, { type: 'buffer', bookType: 'xlsx' });
+      
+      res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+      res.setHeader('Content-Disposition', `attachment; filename="${filename}.xlsx"`);
+      res.send(excelBuffer);
+    } else {
+      // Export as CSV
+      const createCsvWriter = require('csv-writer').createObjectCsvWriter;
+      const path = require('path');
+      const fs = require('fs');
+      
+      // Ensure directory exists
+      const ensureDirectoryExists = (filePath) => {
+        const dirname = path.dirname(filePath);
+        if (!fs.existsSync(dirname)) {
+          fs.mkdirSync(dirname, { recursive: true });
+        }
+      };
+      
+      const csvWriter = createCsvWriter({
+        path: path.join(__dirname, `../exports/${filename}.csv`),
+        header: [
+          { id: 'Metric', title: 'Metric' },
+          { id: 'Value', title: 'Value' },
+          { id: 'Period', title: 'Period' }
+        ]
+      });
+      
+      ensureDirectoryExists(path.join(__dirname, '../exports/'));
+      await csvWriter.writeRecords(exportData);
+      
+      res.setHeader('Content-Type', 'text/csv');
+      res.setHeader('Content-Disposition', `attachment; filename="${filename}.csv"`);
+      res.download(path.join(__dirname, `../exports/${filename}.csv`));
+    }
+    
+    console.log(`Exported overview data in ${format} format`);
+  } catch (error) {
+    console.error('Error exporting overview:', error);
+    res.status(500).json({ message: 'Failed to export overview', error: error.message });
+  }
+});
+
+// ==================== SESSION MANAGEMENT ROUTES ====================
+router.get("/sessions/active/:userId", getActiveSession);
+
+// ==================== ADMIN SESSION MANAGEMENT ROUTES ====================
+// Admin can start session for any employee
+router.post("/admin-sessions/start", async (req, res) => {
+  try {
+    const { employeeId, employeeName, hourlyRate } = req.body;
+    const adminId = req.user.id;
+    
+    if (!employeeId) {
+      return res.status(400).json({ message: 'Employee ID is required' });
+    }
+    
+    // Check if employee exists
+    const employee = await User.findById(employeeId);
+    if (!employee) {
+      return res.status(404).json({ message: 'Employee not found' });
+    }
+    
+    // Check if employee already has an active session
+    const today = new Date().toISOString().split('T')[0];
+    const existingSession = await ActiveSession.findOne({
+      userId: employeeId,
+      date: today,
+      isActive: true
+    });
+    
+    if (existingSession) {
+      return res.status(400).json({ message: 'Employee already has an active session' });
+    }
+    
+    // Create new session
+    const session = new ActiveSession({
+      userId: employeeId,
+      checkInTime: new Date(),
+      date: today,
+      isActive: true,
+      totalHours: 0,
+      hourlyRate: hourlyRate || employee.hourlyRate || 0,
+      lastUpdated: new Date()
+    });
+    
+    await session.save();
+    
+    res.json({
+      message: `Work session started for ${employeeName || employee.name}`,
+      session: {
+        id: session._id,
+        userId: session.userId,
+        userName: employeeName || employee.name,
+        checkInTime: session.checkInTime,
+        date: session.date,
+        isActive: session.isActive
+      }
+    });
+  } catch (error) {
+    console.error('Error starting admin session:', error);
+    res.status(500).json({ message: 'Failed to start session', error: error.message });
+  }
+});
+
+// Admin can stop session for any employee
+router.post("/admin-sessions/stop", async (req, res) => {
+  try {
+    const { employeeId, employeeName, sessionDuration, sessionSalary } = req.body;
+    const adminId = req.user.id;
+    
+    if (!employeeId) {
+      return res.status(400).json({ message: 'Employee ID is required' });
+    }
+    
+    // Find active session for employee
+    const today = new Date().toISOString().split('T')[0];
+    const session = await ActiveSession.findOne({
+      userId: employeeId,
+      date: today,
+      isActive: true
+    });
+    
+    if (!session) {
+      return res.status(404).json({ message: 'No active session found for this employee' });
+    }
+    
+    // Use provided duration or calculate from session
+    const endTime = new Date();
+    const duration = sessionDuration || Math.floor((endTime - session.checkInTime) / 1000);
+    const hoursWorked = duration / 3600; // Convert to hours
+    const sessionSalaryAmount = sessionSalary || (hoursWorked * (session.hourlyRate || 0));
+    
+    // Update session
+    session.isActive = false;
+    session.totalHours = hoursWorked;
+    session.lastUpdated = endTime;
+    session.forceStopped = true;
+    session.forceStoppedBy = 'admin';
+    session.forceStoppedAt = endTime;
+    
+    await session.save();
+    
+    // Update employee's total hours and salary
+    const employee = await User.findById(employeeId);
+    if (employee) {
+      const hoursWorked = duration / 3600; // Convert seconds to hours
+      const hourlyRate = employee.hourlyRate || 0;
+      const sessionSalary = hoursWorked * hourlyRate;
+      
+      // Update or create attendance record for today
+      const today = new Date().toISOString().split('T')[0];
+      let attendance = await Attendance.findOne({
+        userId: employeeId,
+        date: today
+      });
+      
+      if (!attendance) {
+        // Create new attendance record
+        attendance = new Attendance({
+          userId: employeeId,
+          date: today,
+          status: 'present',
+          checkInTime: session.checkInTime.toLocaleTimeString(),
+          checkOutTime: endTime.toLocaleTimeString(),
+          totalHours: hoursWorked,
+          dailySalary: sessionSalary,
+          sessions: [{
+            checkInTime: session.checkInTime.toLocaleTimeString(),
+            checkOutTime: endTime.toLocaleTimeString(),
+            hoursWorked: hoursWorked,
+            isActive: false,
+            endedAt: endTime
+          }]
+        });
+      } else {
+        // Update existing attendance record
+        attendance.totalHours = (attendance.totalHours || 0) + hoursWorked;
+        attendance.dailySalary = (attendance.dailySalary || 0) + sessionSalary;
+        attendance.checkOutTime = endTime.toLocaleTimeString();
+        
+        // Add session to sessions array
+        attendance.sessions.push({
+          checkInTime: session.checkInTime.toLocaleTimeString(),
+          checkOutTime: endTime.toLocaleTimeString(),
+          hoursWorked: hoursWorked,
+          isActive: false,
+          endedAt: endTime
+        });
+      }
+      
+      await attendance.save();
+      
+      res.json({
+        message: `Work session stopped for ${employeeName || employee.name}`,
+        session: {
+          id: session._id,
+          userId: session.userId,
+          userName: employeeName || employee.name,
+          checkInTime: session.checkInTime,
+          endTime: endTime,
+          duration: duration,
+          hoursWorked: hoursWorked,
+          hourlyRate: session.hourlyRate,
+          sessionSalary: sessionSalaryAmount,
+          stoppedBy: 'admin'
+        },
+        attendance: {
+          totalHours: attendance.totalHours,
+          dailySalary: attendance.dailySalary
+        }
+      });
+    } else {
+      res.json({
+        message: `Work session stopped for ${employeeName}`,
+        session: {
+          id: session._id,
+          userId: session.userId,
+          userName: employeeName,
+          checkInTime: session.checkInTime,
+          endTime: endTime,
+          duration: duration,
+          stoppedBy: 'admin'
+        }
+      });
+    }
+  } catch (error) {
+    console.error('Error stopping admin session:', error);
+    res.status(500).json({ message: 'Failed to stop session', error: error.message });
+  }
+});
+
+router.post("/sessions/force-stop/:sessionId", forceStopSession);
+
+// Clear all dummy sessions (for cleanup)
+router.delete("/admin-sessions/clear-dummy", async (req, res) => {
+  try {
+    const result = await ActiveSession.deleteMany({
+      $or: [
+        { userName: { $regex: /dummy/i } },
+        { userName: { $regex: /test/i } },
+        { userName: { $regex: /unknown/i } },
+        { userName: { $regex: /employee/i } }
+      ]
+    });
+    
+    res.json({
+      message: `Cleared ${result.deletedCount} dummy sessions`,
+      deletedCount: result.deletedCount
+    });
+  } catch (error) {
+    console.error('Error clearing dummy sessions:', error);
+    res.status(500).json({ message: 'Failed to clear dummy sessions', error: error.message });
+  }
+});
+
+// Clear all active sessions (emergency cleanup)
+router.delete("/admin-sessions/clear-all", async (req, res) => {
+  try {
+    const result = await ActiveSession.deleteMany({});
+    
+    res.json({
+      message: `Cleared all ${result.deletedCount} active sessions`,
+      deletedCount: result.deletedCount
+    });
+  } catch (error) {
+    console.error('Error clearing all sessions:', error);
+    res.status(500).json({ message: 'Failed to clear all sessions', error: error.message });
   }
 });
 

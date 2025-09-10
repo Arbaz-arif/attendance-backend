@@ -7,7 +7,7 @@ const Product = require('./Models/product.model');
 const User = require('./Models/User.js');
 
 const productRoute = require('./Routes/product-route.js');
-const { verifyAdmin, verifyToken } = require('./middleware/auth.js');
+const { verifyAdmin, verifyToken, verifyUserOrAdmin } = require('./middleware/auth.js');
 
 //dbConnect();
 
@@ -24,18 +24,31 @@ app.use("/api/admin", verifyAdmin, require("./Routes/admin"));
 app.use("/api/holidays", require("./Routes/holidays.js"));
 app.use("/api/sessions", verifyToken, require("./Routes/sessions.js"));
 
-app.listen(5000, () => {
-    console.log('server is running');
-});
+// User profile update route (allows users to update their own profile)
+app.use("/api/user", verifyUserOrAdmin, require("./Routes/userProfile.js"));
 
-app.get('/', (req, res) => {
-    res.send('hello pakistan');
-});
-
-mongoose.connect("mongodb+srv://arbazarif4:Arbaz454466@backenddb.weji4w9.mongodb.net/Crud-Api?retryWrites=true&w=majority&appName=backendDB")
+// Connect to MongoDB
+mongoose.connect(process.env.MONGODB_URI || "mongodb+srv://arbazarif4:Arbaz454466@backenddb.weji4w9.mongodb.net/Crud-Api?retryWrites=true&w=majority&appName=backendDB")
     .then(() => {
         console.log("Connected to database");
     })
     .catch(() => {
         console.log("database not Connected");
     });
+
+app.get('/', (req, res) => {
+    res.send('Attendance Management API is running!');
+});
+
+// For Vercel deployment
+const PORT = process.env.PORT || 5000;
+
+// Only start server if not in Vercel environment
+if (process.env.NODE_ENV !== 'production' || !process.env.VERCEL) {
+    app.listen(PORT, () => {
+        console.log(`Server is running on port ${PORT}`);
+    });
+}
+
+// Export for Vercel
+module.exports = app;

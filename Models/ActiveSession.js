@@ -25,6 +25,18 @@ const activeSessionSchema = new mongoose.Schema({
   lastUpdated: {
     type: Date,
     default: Date.now
+  },
+  forceStopped: {
+    type: Boolean,
+    default: false
+  },
+  forceStoppedBy: {
+    type: String,
+    default: null
+  },
+  forceStoppedAt: {
+    type: Date,
+    default: null
   }
 }, {
   timestamps: true
