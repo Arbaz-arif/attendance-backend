@@ -1,4 +1,14 @@
 {
+  "name": "attendance-backend",
+  "version": "1.0.0",
+  "main": "index.js",
+  "type": "commonjs",
+  "scripts": {
+    "dev": "nodemon index.js",         
+    "start": "node index.js",          
+    "serve": "node index.js",
+    "vercel-build": "echo 'Vercel build step'"  
+  },
   "dependencies": {
     "bcrypt": "^6.0.0",
     "bcryptjs": "^3.0.2",
@@ -15,19 +25,5 @@
   },
   "devDependencies": {
     "nodemon": "^3.1.10"
-  },
-  "name": "crud",
-  "version": "1.0.0",
-  "main": "index.js",
-  "type": "commonjs",
-  "scripts": {
-    "start": "node index.js",
-    "test": "echo \"Error: no test specified\" && exit 1",
-    "serve": "node index.js",
-    "dev": "nodemon index.js"
-  },
-  "keywords": [],
-  "author": "",
-  "license": "ISC",
-  "description": ""
+  }
 }
