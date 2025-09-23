@@ -13,11 +13,11 @@ app.use(express.json());
 app.use(express.urlencoded({ extended: false }));
 app.use(cors({
     origin: [
-      "http://localhost:3000", 
-      "https://attendance-frontend-sand.vercel.app"
+      "http://localhost:3000",
+      "https://attendance-frontend-sepia.vercel.app"
     ],
     methods: ["GET", "POST", "PUT", "DELETE"],
-    credentials: true
+    allowedHeaders: ["Content-Type", "Authorization"]
   }));
 
 // Routes
