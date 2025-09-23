@@ -9,12 +9,16 @@ const User = require('./Models/User.js');
 const productRoute = require('./Routes/product-route.js');
 const { verifyAdmin, verifyToken, verifyUserOrAdmin } = require('./middleware/auth.js');
 
-//dbConnect();
-
-//middlewares
 app.use(express.json());
 app.use(express.urlencoded({ extended: false }));
-app.use(cors());
+app.use(cors({
+    origin: [
+      "http://localhost:3000", 
+      "https://attendance-frontend-sand.vercel.app"
+    ],
+    methods: ["GET", "POST", "PUT", "DELETE"],
+    credentials: true
+  }));
 
 // Routes
 app.use("/api/products", productRoute);
