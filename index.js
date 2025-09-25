@@ -1,5 +1,6 @@
 const express = require('express');
-//const dbConnect = require('./dbConnect');
+const dbConnect = require('./Controller/dbConnect');
+
 const cors = require('cors');
 const mongoose = require('mongoose');
 const app = express();
@@ -20,6 +21,9 @@ app.use(cors({
     allowedHeaders: ["Content-Type", "Authorization"]
   }));
 
+// Initialize DB connection
+dbConnect();
+
 // Routes
 app.use("/api/products", productRoute);
 app.use("/api/auth", require("./Routes/auth.js"));
@@ -32,17 +36,19 @@ app.use("/api/sessions", verifyToken, require("./Routes/sessions.js"));
 app.use("/api/user", verifyUserOrAdmin, require("./Routes/userProfile.js"));
 
 // Connect to MongoDB
-mongoose.connect(process.env.MONGODB_URI || "mongodb+srv://arbazarif4:Arbaz454466@backenddb.weji4w9.mongodb.net/Crud-Api?retryWrites=true&w=majority&appName=backendDB")
-    .then(() => {
-        console.log("Connected to database");
-    })
-    .catch(() => {
-        console.log("database not Connected");
-    });
+//mongoose.connect(process.env.MONGODB_URI || "mongodb+srv://arbazarif4:HUYNNkELy5O5MiH6@backenddb.weji4w9.mongodb.net/?retryWrites=true&w=majority&appName=backendDB")
+   // .then(() => {
+   //    console.log("Connected to database");
+  //  })
+  //  .catch(() => {
+        //console.log("database not Connected");
+//    });
 
 app.get('/', (req, res) => {
     res.send('Attendance Management API is running!');
 });
+
+// (health endpoint removed)
 
 // For Vercel deployment
 const PORT = process.env.PORT || 5000;
@@ -55,4 +61,4 @@ if (process.env.NODE_ENV !== 'production' || !process.env.VERCEL) {
 }
 
 // Export for Vercel
-module.exports = app;
+module.exports = app; 
