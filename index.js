@@ -15,10 +15,14 @@ app.use(express.urlencoded({ extended: false }));
 app.use(cors({
     origin: [
       "http://localhost:3000",
-      "https://attendance-frontend-sepia.vercel.app"
+      "https://attendance-frontend-sepia.vercel.app",
+      "https://attendance-frontend-sepia.vercel.app/",
+      "https://*.vercel.app" // Allow any Vercel subdomain
     ],
-    methods: ["GET", "POST", "PUT", "DELETE"],
-    allowedHeaders: ["Content-Type", "Authorization"]
+    methods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allowedHeaders: ["Content-Type", "Authorization", "X-Requested-With"],
+    credentials: true,
+    optionsSuccessStatus: 200
   }));
 
 // Initialize DB connection
@@ -46,6 +50,15 @@ app.use("/api/user", verifyUserOrAdmin, require("./Routes/userProfile.js"));
 
 app.get('/', (req, res) => {
     res.send('Attendance Management API is running!');
+});
+
+// Debug route for CORS testing
+app.get('/ping', (req, res) => {
+    res.json({ 
+        message: 'pong', 
+        timestamp: new Date().toISOString(),
+        origin: req.headers.origin || 'no-origin'
+    });
 });
 
 // (health endpoint removed)
