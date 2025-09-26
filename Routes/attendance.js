@@ -125,11 +125,33 @@ router.post("/mark", async (req, res) => {
     });
 
     if (existingAttendance) {
-      return res.status(409).json({ 
-        message: "Attendance already marked for this date",
-        existingStatus: existingAttendance.status,
-        canEdit: true
-      });
+      // If attendance already exists, update it to present instead of returning error
+      if (existingAttendance.status !== 'present') {
+        existingAttendance.status = 'present';
+        if (checkInTime) {
+          existingAttendance.checkInTime = checkInTime;
+        }
+        existingAttendance.updatedAt = new Date();
+        await existingAttendance.save();
+        
+        return res.json({ 
+          message: "Attendance updated to present",
+          attendance: {
+            id: existingAttendance._id,
+            userId: existingAttendance.userId,
+            status: existingAttendance.status,
+            date: existingAttendance.date,
+            checkInTime: existingAttendance.checkInTime,
+            updatedAt: existingAttendance.updatedAt
+          }
+        });
+      } else {
+        return res.status(409).json({ 
+          message: "Attendance already marked as present for this date",
+          existingStatus: existingAttendance.status,
+          canEdit: true
+        });
+      }
     }
 
     // Calculate if late (if check-in time is provided and status is present)
@@ -181,6 +203,71 @@ router.post("/mark", async (req, res) => {
     console.error("Error marking attendance:", error);
     res.status(500).json({ 
       message: "Failed to mark attendance",
+      error: error.message 
+    });
+  }
+});
+
+// Update attendance with time and salary (when timer stops)
+router.put("/update", async (req, res) => {
+  try {
+    const { date, checkOutTime, totalHours, dailySalary } = req.body;
+    const userId = req.user?.id; // From auth middleware
+    
+    if (!userId) {
+      return res.status(401).json({ message: "User not authenticated" });
+    }
+    
+    if (!date) {
+      return res.status(400).json({ 
+        message: "Date is required" 
+      });
+    }
+
+    // Find existing attendance record for this user and date
+    const existingAttendance = await Attendance.findOne({ 
+      userId, 
+      date: new Date(date).toISOString().split('T')[0] 
+    });
+
+    if (!existingAttendance) {
+      return res.status(404).json({ 
+        message: "No attendance record found for this date" 
+      });
+    }
+
+    // Update the attendance record with time and salary
+    if (checkOutTime) {
+      existingAttendance.checkOutTime = checkOutTime;
+    }
+    if (totalHours !== undefined) {
+      existingAttendance.totalHours = totalHours;
+    }
+    if (dailySalary !== undefined) {
+      existingAttendance.dailySalary = dailySalary;
+    }
+    existingAttendance.updatedAt = new Date();
+    
+    await existingAttendance.save();
+
+    res.json({ 
+      message: "Attendance updated successfully",
+      attendance: {
+        id: existingAttendance._id,
+        userId: existingAttendance.userId,
+        status: existingAttendance.status,
+        date: existingAttendance.date,
+        checkInTime: existingAttendance.checkInTime,
+        checkOutTime: existingAttendance.checkOutTime,
+        totalHours: existingAttendance.totalHours,
+        dailySalary: existingAttendance.dailySalary,
+        updatedAt: existingAttendance.updatedAt
+      }
+    });
+  } catch (error) {
+    console.error("Error updating attendance:", error);
+    res.status(500).json({ 
+      message: "Failed to update attendance",
       error: error.message 
     });
   }

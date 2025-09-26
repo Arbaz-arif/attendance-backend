@@ -5,14 +5,33 @@ const User = require("../Models/User");
 
 const router = express.Router();
 
-
+// Debug endpoint
+router.get("/debug", async (req, res) => {
+  try {
+    const users = await User.find({}, 'name email role');
+    res.json({ users: users.map(u => ({ name: u.name, email: u.email, role: u.role })) });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
 
 router.post("/login", async (req, res) => {
   try {
     const { email, password } = req.body;
+    console.log("Login attempt for email:", email);
     const user = await User.findOne({ email });
+    console.log("User found:", user ? user.email : "null");
 
-    if (!user || !(await user.comparePassword(password))) {
+    if (!user) {
+      console.log("User not found for email:", email);
+      return res.status(400).json({ message: "Invalid credentials" });
+    }
+
+    const passwordValid = await user.comparePassword(password);
+    console.log("Password valid:", passwordValid);
+
+    if (!passwordValid) {
+      console.log("Invalid password for user:", email);
       return res.status(400).json({ message: "Invalid credentials" });
     }
 
@@ -31,6 +50,7 @@ router.post("/login", async (req, res) => {
       process.env.JWT_SECRET || "your-secret-key",
       { expiresIn: "1d" }
     );
+    console.log("Login successful for user:", user.email);
     res.json({ token });
   } catch (err) {
     console.error("Login error:", err);

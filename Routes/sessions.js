@@ -94,13 +94,34 @@ router.post("/stop", async (req, res) => {
     if (attendance) {
       attendance.checkOutTime = checkOutTime.toTimeString().split(' ')[0].substring(0, 5);
       attendance.totalHours = activeSession.totalHours;
+      
+      // Calculate daily salary based on user's hourly rate
+      const user = await User.findById(userId);
+      const hourlyRate = user?.hourlyRate || 15;
+      attendance.dailySalary = activeSession.totalHours * hourlyRate;
+      
       await attendance.save();
     }
+    
+    // Get user's total work time from all sessions
+    const allSessions = await ActiveSession.find({
+      userId: userId,
+      isActive: false
+    });
+    
+    const totalWorkTime = allSessions.reduce((total, session) => {
+      return total + (session.totalHours || 0);
+    }, 0);
+    
+    const totalSalary = totalWorkTime * (user?.hourlyRate || 15);
     
     res.json({
       message: "Session stopped successfully",
       session: activeSession,
-      totalHours: activeSession.totalHours
+      totalHours: activeSession.totalHours,
+      totalWorkTime: totalWorkTime,
+      totalSalary: totalSalary,
+      dailySalary: attendance?.dailySalary || 0
     });
   } catch (error) {
     console.error("Error stopping session:", error);
@@ -165,6 +186,40 @@ router.get("/history", async (req, res) => {
   } catch (error) {
     console.error("Error getting session history:", error);
     res.status(500).json({ message: "Failed to get session history", error: error.message });
+  }
+});
+
+// Get user's total work time and salary
+router.get("/totals", async (req, res) => {
+  try {
+    const userId = req.user._id;
+    
+    // Get user's hourly rate
+    const user = await User.findById(userId);
+    const hourlyRate = user?.hourlyRate || 15;
+    
+    // Get all completed sessions
+    const allSessions = await ActiveSession.find({
+      userId: userId,
+      isActive: false
+    });
+    
+    // Calculate total work time and salary
+    const totalWorkTime = allSessions.reduce((total, session) => {
+      return total + (session.totalHours || 0);
+    }, 0);
+    
+    const totalSalary = totalWorkTime * hourlyRate;
+    
+    res.json({
+      totalWorkTime: totalWorkTime,
+      totalSalary: totalSalary,
+      hourlyRate: hourlyRate,
+      totalSessions: allSessions.length
+    });
+  } catch (error) {
+    console.error("Error getting user totals:", error);
+    res.status(500).json({ message: "Failed to get user totals", error: error.message });
   }
 });
 
