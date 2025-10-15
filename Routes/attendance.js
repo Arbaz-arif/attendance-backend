@@ -6,6 +6,175 @@ const User = require("../Models/User");
 const { startSession, stopSession, getActiveSession } = require("../Controller/sessionController");
 const mongoose = require("mongoose");
 
+// Timezone helpers - enforce Canada (America/Toronto)
+const CANADA_TZ = 'America/Toronto';
+const getTodayCanada = () => new Intl.DateTimeFormat('en-CA', {
+  timeZone: CANADA_TZ,
+  year: 'numeric', month: '2-digit', day: '2-digit'
+}).format(new Date());
+const getTimeCanada = () => new Intl.DateTimeFormat('en-CA', {
+  timeZone: CANADA_TZ,
+  hour12: false, hour: '2-digit', minute: '2-digit'
+}).format(new Date());
+
+// ===== Simple Check-in/Check-out (REST, no sockets) =====
+
+// Test endpoint to verify authentication
+router.get("/test", async (req, res) => {
+  try {
+    res.json({ 
+      message: "Authentication test successful", 
+      user: req.user ? { id: req.user._id, name: req.user.name, email: req.user.email } : null 
+    });
+  } catch (error) {
+    res.status(500).json({ message: "Test failed", error: error.message });
+  }
+});
+
+// POST /api/attendance/checkin
+router.post("/checkin", async (req, res) => {
+  try {
+    console.log('=== CHECK-IN REQUEST START ===');
+    console.log('Request body:', req.body);
+    console.log('Request headers:', req.headers);
+    console.log('Request user:', req.user);
+    
+    // Get userId from authenticated user (from JWT token)
+    const userId = req.user?._id || req.user?.id;
+    if (!userId) {
+      console.error('Check-in error: No user ID found in request', { user: req.user });
+      return res.status(401).json({ message: "User not authenticated" });
+    }
+
+    console.log('Check-in attempt for user:', userId, 'Date:', getTodayCanada());
+
+    const today = getTodayCanada();
+    const nowHHMM = getTimeCanada();
+
+    // Simple test - just return success for now
+    console.log('=== CHECK-IN REQUEST SUCCESS ===');
+    res.json({ 
+      message: 'Check-in test successful', 
+      userId: userId,
+      date: today,
+      time: nowHHMM
+    });
+    
+    return; // Temporary - remove this after testing
+    
+    // Check if attendance already exists for today
+    let attendance = await Attendance.findOne({ userId, date: today });
+    console.log('Existing attendance found:', attendance ? 'Yes' : 'No');
+    
+    if (!attendance) {
+      console.log('Creating new attendance record');
+      attendance = new Attendance({
+        userId,
+        date: today,
+        status: 'present',
+        sessions: []
+      });
+    } else {
+      console.log('Found existing attendance with sessions:', attendance.sessions.length);
+    }
+
+    // Prevent duplicate active sessions
+    const active = attendance.sessions.find(s => s.isActive);
+    if (active) {
+      console.log('User already checked in:', userId);
+      return res.status(400).json({ message: 'Already checked in' });
+    }
+
+    console.log('Adding new session');
+    attendance.sessions.push({ checkInTime: nowHHMM, isActive: true, createdAt: new Date() });
+    attendance.isActive = true;
+    
+    console.log('Saving attendance record');
+    await attendance.save();
+
+    console.log('Check-in successful for user:', userId);
+    res.json({ message: 'Checked in successfully', attendance });
+  } catch (error) {
+    console.error('Error checking in:', error);
+    if (error.code === 11000) {
+      // Duplicate key error
+      console.error('Duplicate key error - attendance already exists for this user and date');
+      return res.status(400).json({ message: 'Attendance already exists for today' });
+    }
+    res.status(500).json({ message: 'Failed to check in', error: error.message });
+  }
+});
+
+// POST /api/attendance/checkout
+router.post("/checkout", async (req, res) => {
+  try {
+    // Get userId from authenticated user (from JWT token)
+    const userId = req.user?._id || req.user?.id;
+    if (!userId) {
+      console.error('Check-out error: No user ID found in request', { user: req.user });
+      return res.status(401).json({ message: "User not authenticated" });
+    }
+
+    console.log('Check-out attempt for user:', userId);
+
+    const today = getTodayCanada();
+    const nowHHMM = getTimeCanada();
+
+    const attendance = await Attendance.findOne({ userId, date: today });
+    if (!attendance) return res.status(404).json({ message: 'No attendance record found for today' });
+
+    // Find active session
+    const idx = attendance.sessions.findIndex(s => s.isActive);
+    if (idx === -1) return res.status(400).json({ message: 'Not currently checked in' });
+
+    // Close session
+    attendance.sessions[idx].checkOutTime = nowHHMM;
+    attendance.sessions[idx].isActive = false;
+    attendance.sessions[idx].endedAt = new Date();
+
+    // Save to trigger pre-save totals/dailySalary recalculation
+    await attendance.save();
+
+    // Update user's lifetime total hours
+    const user = await User.findById(userId);
+    const increment = attendance.sessions[idx].sessionHours || 0;
+    if (user && increment > 0) {
+      user.totalWorkingHours = (user.totalWorkingHours || 0) + increment;
+      await user.save();
+    }
+
+    console.log('Check-out successful for user:', userId);
+    res.json({ message: 'Checked out successfully', attendance, user });
+  } catch (error) {
+    console.error('Error checking out:', error);
+    res.status(500).json({ message: 'Failed to check out', error: error.message });
+  }
+});
+
+// GET /api/attendance/current-day (present grid)
+router.get('/current-day', async (req, res) => {
+  try {
+    const today = getTodayCanada();
+    const records = await Attendance.find({ date: today }).populate('userId', 'name email department position');
+    // Return only relevant info for grid
+    const present = records
+      .filter(r => r.isActive || r.sessions.some(s => s.isActive))
+      .map(r => ({
+        id: r._id,
+        userId: r.userId?._id,
+        name: r.userId?.name,
+        email: r.userId?.email,
+        department: r.userId?.department,
+        position: r.userId?.position,
+        checkInTime: (r.sessions.find(s => s.isActive) || r.sessions[r.sessions.length - 1])?.checkInTime || r.checkInTime || '',
+        status: 'present'
+      }));
+    res.json(present);
+  } catch (error) {
+    console.error('Error getting current-day attendance:', error);
+    res.status(500).json({ message: 'Failed to fetch current-day attendance', error: error.message });
+  }
+});
 // Mark attendance with time tracking (admin route)
 router.post("/", async (req, res) => {
   try {

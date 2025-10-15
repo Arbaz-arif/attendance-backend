@@ -47,6 +47,12 @@ const userSchema = new mongoose.Schema({
     type: Number,
     default: 0,
     min: 0
+  },
+  // Lifetime accumulated working hours for this user
+  totalWorkingHours: {
+    type: Number,
+    default: 0,
+    min: 0
   }
 }, {
   timestamps: true // Automatically adds createdAt & updatedAt
